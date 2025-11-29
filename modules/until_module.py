@@ -288,6 +288,7 @@ class AllGather(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, tensor, args):
+        tensor = tensor.contiguous()
         output = [torch.empty_like(tensor) for _ in range(args.world_size)]
         torch.distributed.all_gather(output, tensor)
         ctx.rank = args.rank

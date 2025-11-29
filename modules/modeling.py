@@ -316,9 +316,11 @@ class CLIP4Clip(CLIP4ClipPreTrainedModel):
 
         word_feat, text_feat, patch_feat, video_feat = self.get_sequence_visual_output(input_ids, token_type_ids, attention_mask,
                                                                          video, video_mask, shaped=True, video_frame=video_frame)
+        # word_feat, text_feat, patch_feat, frame_feat, video_feat = self.get_sequence_visual_output(input_ids, token_type_ids, attention_mask,
+        #                                                                  video, video_mask, shaped=True, video_frame=video_frame)
 
         if self.training:
-            sim_matrix1, sim_matrix2,sim_matrix3, sim_matrix4 = self.get_max_similarity_logits(word_feat, text_feat, patch_feat, video_feat,attention_mask, video_mask, shaped=True)
+            sim_matrix1, sim_matrix2, sim_matrix3, sim_matrix4 = self.get_max_similarity_logits(word_feat, text_feat, patch_feat, video_feat,attention_mask, video_mask, shaped=True)
             sim_loss = ( self.loss_fct(sim_matrix1) + self.loss_fct(sim_matrix2)+  self.loss_fct(sim_matrix3) + self.loss_fct(sim_matrix4)) / 4.0
 
                         
@@ -335,16 +337,16 @@ class CLIP4Clip(CLIP4ClipPreTrainedModel):
             video_mask = video_mask.view(-1, video_mask.shape[-1])
 
         if self.training and torch.cuda.is_available():  # batch merge here
-            text_feat = allgather(text_feat, self.task_config)
-            video_feat = allgather(video_feat, self.task_config)
-            word_feat = allgather(word_feat, self.task_config)
-            patch_feat = allgather(patch_feat, self.task_config)
+            text_feat = allgather(text_feat, self.task_config)       # (128, 512)           B, D
+            video_feat = allgather(video_feat, self.task_config)     # (128, 3, 512)        B, Ne, D
+            word_feat = allgather(word_feat, self.task_config)       # (128, 28, 512)       B, Np, D
+            patch_feat = allgather(patch_feat, self.task_config)     # (128, 12, 12, 512)   B, L, No, D
 
             video_mask = allgather(video_mask, self.task_config)
             torch.distributed.barrier()  # force sync
 
         #ESPM
-        text_feat =  F.normalize(text_feat, p=2, dim=1) ## B x D
+        text_feat =  F.normalize(text_feat, p=2, dim=1) ## B x D  128 * 512
         video_feat = F.normalize(video_feat, p=2, dim=2)  # 128 3 512
         retrieve_logits = torch.einsum('ad,bkd->abk', [text_feat, video_feat]) # 128 128 3
         retrieve_logits = retrieve_logits.max(2)[0] # 128 128
@@ -352,11 +354,11 @@ class CLIP4Clip(CLIP4ClipPreTrainedModel):
         #OPPM
         word_feat = F.normalize(word_feat, p=2, dim=2) # B x _ * D
         patch_feat =  F.normalize(patch_feat, p=2, dim=3) # B x F * _ * D
-        retrieve_logits_2 = torch.einsum('aid, bfjd->abfij', [word_feat, patch_feat])
+        retrieve_logits_2 = torch.einsum('aid, bfjd->abfij', [word_feat, patch_feat]) # (128, 128, 12, 28, 12) B, B, L, Np, No
 
-        retrieve_logits_2 = retrieve_logits_2.max(3)[0]  
-        retrieve_logits_2 = retrieve_logits_2.max(2)[0]  
-        retrieve_logits_2 = retrieve_logits_2.sum(2) / self.patch_num 
+        retrieve_logits_2 = retrieve_logits_2.max(3)[0]  # - Np : B, B, L, No
+        retrieve_logits_2 = retrieve_logits_2.max(2)[0]  # - L  : B, B, No
+        retrieve_logits_2 = retrieve_logits_2.sum(2) / self.patch_num  # - No : B, B / 128, 128
         
 
         if self.training:
@@ -376,18 +378,19 @@ class CLIP4Clip(CLIP4ClipPreTrainedModel):
         sequence_hidden = self.clip.encode_text(input_ids, return_hidden=True)[1].float()
         text_feat = sequence_hidden.view(bs_pair, -1, sequence_hidden.size(-1)) #(128, 32, 512)
         word_weights = self.word_prototype_weight(text_feat) #(128, 32, 28)
-        text_word_proto = torch.einsum('bmd,bmn->bnd', text_feat, word_weights) #（128,28, 512）
+        text_word_proto = torch.einsum('bmd,bmn->bnd', text_feat, word_weights) #(128, 28, 512)
         
         cls_text_feat = text_feat.contiguous()
-        cls_text_feat = cls_text_feat[torch.arange(cls_text_feat.shape[0]), torch.sum(attention_mask, dim=-1) - 1, :]  
+        cls_text_feat = cls_text_feat[torch.arange(cls_text_feat.shape[0]), torch.sum(attention_mask, dim=-1) - 1, :]  # EOS
 
+        # (128, 28, 512)  (128, 512)
         return text_word_proto, cls_text_feat
 
     def get_visual_output(self, video, video_mask, shaped=False, video_frame=-1):
         if shaped is False:
             video_mask = video_mask.view(-1, video_mask.shape[-1])
             video = torch.as_tensor(video).float()
-            b, pair, bs, ts, channel, h, w = video.shape
+            b, pair, bs, ts, channel, h, w = video.shape        # Pair x L x T x 3 x H x W
             video = video.view(b * pair * bs * ts, channel, h, w)
             video_frame = bs * ts
             
@@ -395,25 +398,27 @@ class CLIP4Clip(CLIP4ClipPreTrainedModel):
 
 
         cls_video_feat, video_patch_feat = self.clip.encode_image_tokens(video, return_hidden=True) #shape (128*12, 50, 512) 
-        cls_video_feat = cls_video_feat.float()
-        video_patch_feat = video_patch_feat.float()
+        cls_video_feat = cls_video_feat.float()         #shape (128*12, 512)
+        video_patch_feat = video_patch_feat.float()     #shape (128*12, 50, 512) 
         frame_num = video_patch_feat.shape[0]
         patch_dim = video_patch_feat.shape[2]
-        #patch
+
+        # patch
         patch_weights = self.patch_prototype_weight(video_patch_feat)
-        # cls_video_feat
         video_patch_proto = torch.einsum('bmd,bmn->bnd', video_patch_feat, patch_weights)
-        video_patch_proto = torch.cat((cls_video_feat.unsqueeze(1),video_patch_proto), 1) #（128*12, 12, 512）
-        video_patch_proto = video_patch_proto.reshape(bs_pair, self.task_config.max_frames, self.patch_num, patch_dim)
+        video_patch_proto = torch.cat((cls_video_feat.unsqueeze(1),video_patch_proto), 1) #(128*12, 12, 512)
+        video_patch_proto = video_patch_proto.reshape(bs_pair, self.task_config.max_frames, self.patch_num, patch_dim)  #(128, 12, 12, 512)
 
-        video_frame_proto = video_patch_proto.reshape(bs_pair,  self.patch_num * self.task_config.max_frames,patch_dim)
+        video_frame_proto = video_patch_proto.reshape(bs_pair,  self.patch_num * self.task_config.max_frames,patch_dim)  #(128, 144, 512)
         video_frame_proto = self.frame_decoder(video_frame_proto)
+        video_frame_proto = 0.5 * video_frame_proto + 0.5 * cls_video_feat.reshape(bs_pair, self.task_config.max_frames, patch_dim)  #(128, 12, 512)
 
-
-        video_frame_proto = 0.5 * video_frame_proto + 0.5 * cls_video_feat.reshape(bs_pair, self.task_config.max_frames, patch_dim)
         video_frame_proto = self.event_decoder(video_frame_proto)
         video_frame_proto = 0.5 * video_frame_proto + 0.5 * cls_video_feat.reshape(bs_pair, self.task_config.max_frames,patch_dim).mean(1).unsqueeze(1).repeat(1,video_frame_proto.shape[1],1)
+        
+        # (128, 12, 12, 512)  (128, 12, 512)   (128, 3, 512)
         return video_patch_proto, video_frame_proto
+        # return video_patch_proto, video_frame_proto, video_event_proto
 
 
 
@@ -431,9 +436,11 @@ class CLIP4Clip(CLIP4ClipPreTrainedModel):
 
         word_feat, text_feat =self.get_sequence_output(input_ids, token_type_ids, attention_mask, shaped=True)
 
-        patch_feat, frame_feat = self.get_visual_output(video, video_mask, shaped=True, video_frame=video_frame)
+        patch_feat, event_feat = self.get_visual_output(video, video_mask, shaped=True, video_frame=video_frame)
+        # patch_feat, frame_feat, event_feat = self.get_visual_output(video, video_mask, shaped=True, video_frame=video_frame)
 
-        return word_feat, text_feat, patch_feat, frame_feat
+        return word_feat, text_feat, patch_feat, event_feat
+        # return word_feat, text_feat, patch_feat, frame_feat, event_feat
 
 
     def _get_cross_output(self, sequence_output, visual_output, attention_mask, video_mask):

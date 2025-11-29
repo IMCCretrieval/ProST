@@ -22,6 +22,7 @@ from dataloaders.data_dataloaders import DATALOADER_DICT
 torch.distributed.init_process_group(backend="nccl")
 import time
 global logger
+pid = os.getpid()
 
 def get_args(description='CLIP4Clip on Retrieval Task'):
     parser = argparse.ArgumentParser(description=description)
@@ -75,7 +76,7 @@ def get_args(description='CLIP4Clip on Retrieval Task'):
     parser.add_argument("--datatype", default="msrvtt", type=str, help="Point the dataset to finetune.")
 
     parser.add_argument("--world_size", default=0, type=int, help="distribted training")
-    parser.add_argument("--local_rank", default=0, type=int, help="distribted training")
+    parser.add_argument("--local-rank", default=0, type=int, help="distribted training")
     parser.add_argument("--rank", default=0, type=int, help="distribted training")
     parser.add_argument('--adap_para', type=float, default=0.2, help='coefficient for bert branch.')
     parser.add_argument('--coef_lr', type=float, default=1., help='coefficient for bert branch.')
@@ -145,7 +146,13 @@ def set_seed_logger(args):
     if not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir, exist_ok=True)
 
-    logger = get_logger(os.path.join(args.output_dir, "log.txt"))
+    # logger = get_logger(os.path.join(args.output_dir, "log.txt"))
+    if args.do_train:
+        logger = get_logger(os.path.join(args.output_dir, "train.log"))
+    elif args.do_eval:
+        logger = get_logger(os.path.join(args.output_dir, "eval.log"))
+
+    logger.info(f"PID: {pid}")
 
     if args.local_rank == 0:
         logger.info("Effective parameters:")
@@ -520,7 +527,7 @@ def eval_epoch(args, model, test_dataloader, device, n_gpu):
         logger.info('\t Length-T: {}, Length-V:{}'.format(len(sim_matrix), len(sim_matrix[0])))
     logger.info("------------------------------------------------------------")
     logger.info("Text-to-Video:")
-    logger.info('R@1: {:.1f}  '.format(my_post['R1']))
+    logger.info('R@1(Top 1 hit percent): {:.1f}  '.format(my_post['R1']))
     if multi_sentence_:
         for i in np.arange(0.8,1.8,0.1):
             aaa = tensor_text_to_video_metrics(sim_matrix_f+ sim_matrix_p * i)
@@ -537,6 +544,15 @@ def eval_epoch(args, model, test_dataloader, device, n_gpu):
                 format(i, aaa['R1'], aaa['R5'], aaa['R10'], aaa['MR'], aaa['MeanR']))
             logger.info(" {:.1f} All V2T: R@1: {:.1f} - R@5: {:.1f} - R@10: {:.1f} - Median R: {:.1f} - Mean R: {:.1f}".
                 format(i, bbb['R1'], bbb['R5'], bbb['R10'], bbb['MR'], bbb['MeanR']))
+    logger.info("------------------------------------------------------------")
+    logger.info("Text-to-Video:")
+    logger.info('\t>>>  R@1: {:.1f} - R@5: {:.1f} - R@10: {:.1f} - Median R: {:.1f} - Mean R: {:.1f}'.
+                format(tv_metrics['R1'], tv_metrics['R5'], tv_metrics['R10'], tv_metrics['MR'], tv_metrics['MeanR']))
+    logger.info("Video-to-Text:")
+    logger.info('\t>>>  R@1: {:.1f} - R@5: {:.1f} - R@10: {:.1f} - Median R: {:.1f} - Mean R: {:.1f}'.
+                format(vt_metrics['R1'], vt_metrics['R5'], vt_metrics['R10'], vt_metrics['MR'], vt_metrics['MeanR']))
+    logger.info('Rsum: {:.1f}  '.
+                format(tv_metrics['R1'] + tv_metrics['R5'] + tv_metrics['R10'] + vt_metrics['R1'] + vt_metrics['R5'] + vt_metrics['R10']))
     logger.info("------------------------------------------------------------")
     R1 = tv_metrics['R1']
     return R1
@@ -629,6 +645,7 @@ def main():
         global_step = 0
         for epoch in range(args.epochs):
             train_sampler.set_epoch(epoch)
+            logger.info("\n")
             tr_loss, global_step = train_epoch(epoch, args, model, train_dataloader, device, n_gpu, optimizer,
                                                scheduler, global_step, local_rank=args.local_rank)
             if args.local_rank == 0:
